@@ -47,7 +47,7 @@ Uses `helm upgrade --install` for idempotency. Helm must be available in `$PATH`
 
 Charts are downloaded first with `helm pull` into a temporary directory, then installed from the local archive, so a failed download can be retried (see [download retries](#download-retries)). Charts are located with `--repo`, so oinc does not add repositories to your Helm configuration.
 
-- **Istio**: installs the Sail operator from a GitHub release tarball, then creates an `Istio` CR in the `Ready` phase
+- **Istio**: installs the Sail operator from a GitHub release tarball, then in the `Ready` phase creates an `Istio` CR and waits for it to become ready. The CR takes its images from `docker.io/istio` (`spec.values.global.hub`), as Sail releases up to 1.30 default to registries Istio has retired. A timeout names what the istiod pods are waiting on, such as a failed image pull. An existing CR is left as it is: a cluster created by an earlier oinc keeps Sail's registry until it is recreated, or `istio/default` is deleted and the addon installed again.
 - **Kuadrant**: installs the operator chart from `https://kuadrant.io/helm-charts/`, then creates a `Kuadrant` CR and waits for it to become ready
 - **RHDH**: installs the `backstage` chart from the RHDH chart repository into the `rhdh` namespace (see below)
 - **MCP Gateway**: uses the OCI chart at `oci://ghcr.io/kuadrant/charts/mcp-gateway` for the instance in `mcp-gateway-system`; reuses Kuadrant's bundled controller and CRDs when available, otherwise installs the full chart. Creates a Gateway and ReferenceGrant in `gateway-system` as prerequisites.
