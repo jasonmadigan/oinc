@@ -20,6 +20,7 @@ import (
 const (
 	retiredPilotImage = "gcr.io/istio-release/pilot:1.29.0"
 	pullBackOff       = `Back-off pulling image "gcr.io/istio-release/pilot:1.29.0": ErrImagePull: unable to pull image or OCI artifact: pull image err: initializing source docker://gcr.io/istio-release/pilot:1.29.0: Requesting bearer token: received unexpected HTTP status: 403 Forbidden`
+	pullForbidden     = `unable to pull image or OCI artifact: pull image err: initializing source docker://gcr.io/istio-release/pilot:1.29.0: Requesting bearer token: received unexpected HTTP status: 403 Forbidden`
 )
 
 var istiodNotReady = []any{
@@ -81,6 +82,19 @@ func makeIstiodPod(image, reason, message string) *unstructured.Unstructured {
 			},
 		},
 	}}
+}
+
+// makeUnschedulableIstiodPod returns an istiod pod no node has room for.
+func makeUnschedulableIstiodPod(image string) *unstructured.Unstructured {
+	pod := makeIstiodPod(image, "", "")
+	pod.Object["status"] = map[string]any{
+		"phase": "Pending",
+		"conditions": []any{map[string]any{
+			"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+			"message": "0/1 nodes are available: 1 Insufficient memory.",
+		}},
+	}
+	return pod
 }
 
 // sail's defaults point at registries istio has retired, so the CR must name
@@ -174,11 +188,8 @@ func TestWaitForIstioReady(t *testing.T) {
 		}
 	})
 
-	// the CR of an earlier oinc: no hub, so sail's retired default
-	t.Run("names a failed image pull and the way out", func(t *testing.T) {
-		cr := makeIstio(istiodNotReady)
-		unstructured.RemoveNestedField(cr.Object, "spec", "values")
-		cfg := istioConfig(cr, makeIstiodPod(retiredPilotImage, "ImagePullBackOff", pullBackOff))
+	t.Run("names a failed image pull", func(t *testing.T) {
+		cfg := istioConfig(makeIstio(istiodNotReady), makeIstiodPod(retiredPilotImage, "ImagePullBackOff", pullBackOff))
 		err := waitForIstioReady(ctx, cfg, 20*time.Millisecond, time.Millisecond)
 		if err == nil {
 			t.Fatal("want timeout while istiod cannot pull its image")
@@ -191,9 +202,6 @@ func TestWaitForIstioReady(t *testing.T) {
 			"image " + retiredPilotImage,
 			"ImagePullBackOff",
 			"403 Forbidden",
-			"sets no values.global.hub",
-			"delete it and re-run",
-			"docker.io/istio",
 		} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("error %q should contain %q", err, want)
@@ -220,8 +228,7 @@ func TestWaitForIstioReady(t *testing.T) {
 		if strings.HasSuffix(err.Error(), ": ") {
 			t.Errorf("error %q must not end with an empty message", err)
 		}
-		// the CR has oinc's hub, so recreating it would change nothing
-		for _, unwanted := range []string{"istiod-5d8f6c7b9-ready", "unrelated", "CrashLoopBackOff", "delete it"} {
+		for _, unwanted := range []string{"istiod-5d8f6c7b9-ready", "unrelated", "CrashLoopBackOff"} {
 			if strings.Contains(err.Error(), unwanted) {
 				t.Errorf("error %q must not mention %q", err, unwanted)
 			}
@@ -229,15 +236,7 @@ func TestWaitForIstioReady(t *testing.T) {
 	})
 
 	t.Run("unschedulable pod", func(t *testing.T) {
-		pod := makeIstiodPod("docker.io/istio/pilot:1.29.0", "", "")
-		pod.Object["status"] = map[string]any{
-			"phase": "Pending",
-			"conditions": []any{map[string]any{
-				"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
-				"message": "0/1 nodes are available: 1 Insufficient memory.",
-			}},
-		}
-		cfg := istioConfig(makeIstio(istiodNotReady), pod)
+		cfg := istioConfig(makeIstio(istiodNotReady), makeUnschedulableIstiodPod("docker.io/istio/pilot:1.29.0"))
 		err := waitForIstioReady(ctx, cfg, 20*time.Millisecond, time.Millisecond)
 		if err == nil {
 			t.Fatal("want timeout")
@@ -279,6 +278,40 @@ func TestWaitForIstioReady(t *testing.T) {
 			t.Fatal("want error on cancelled context")
 		}
 	})
+}
+
+// a CR from an earlier oinc has no hub, so istiod cannot pull from sail's
+// retired default. recreating the CR fixes that and nothing else.
+func TestIstioRecreateHint(t *testing.T) {
+	const hint = "istio/default sets no values.global.hub and uses sail's default registry: delete it and re-run so oinc can recreate it with docker.io/istio"
+	tests := []struct {
+		name     string
+		hub      bool
+		pod      *unstructured.Unstructured
+		wantHint bool
+	}{
+		{"no hub, image pull back-off", false, makeIstiodPod(retiredPilotImage, "ImagePullBackOff", pullBackOff), true},
+		{"no hub, failed image pull", false, makeIstiodPod(retiredPilotImage, "ErrImagePull", pullForbidden), true},
+		{"no hub, unschedulable", false, makeUnschedulableIstiodPod(retiredPilotImage), false},
+		{"no hub, container creating", false, makeIstiodPod(retiredPilotImage, "ContainerCreating", ""), false},
+		{"oinc's hub, image pull back-off", true, makeIstiodPod("docker.io/istio/pilot:1.29.0", "ImagePullBackOff", `Back-off pulling image "docker.io/istio/pilot:1.29.0"`), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cr := makeIstio(istiodNotReady)
+			if !tt.hub {
+				unstructured.RemoveNestedField(cr.Object, "spec", "values")
+			}
+			err := waitForIstioReady(context.Background(), istioConfig(cr, tt.pod), 20*time.Millisecond, time.Millisecond)
+			if err == nil {
+				t.Fatal("want timeout")
+			}
+			if got := strings.Contains(err.Error(), hint); got != tt.wantHint {
+				t.Errorf("hint shown = %v, want %v, in %q", got, tt.wantHint, err)
+			}
+		})
+	}
 }
 
 // the addon used to report ready as soon as the CR existed, so a control

@@ -133,7 +133,7 @@ func waitForIstioReady(ctx context.Context, cfg *Config, timeout, interval time.
 	cfg.Logger.Info("waiting for istio control plane", "istio", istioName, "namespace", istioNamespace)
 	deadline := time.Now().Add(timeout)
 	why := "not yet observed"
-	hint := ""
+	var last *unstructured.Unstructured
 
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
@@ -143,13 +143,13 @@ func waitForIstioReady(ctx context.Context, cfg *Config, timeout, interval time.
 		if err != nil {
 			why = fmt.Sprintf("cannot get istio: %v", err)
 		} else {
+			last = obj
 			var ready bool
 			ready, why = istioReadyState(obj)
 			if ready {
 				cfg.Logger.Info("istio control plane ready", "istio", istioName)
 				return nil
 			}
-			hint = recreateHint(obj)
 		}
 		cfg.Logger.Debug("waiting for istio control plane", "why", why)
 		select {
@@ -158,13 +158,18 @@ func waitForIstioReady(ctx context.Context, cfg *Config, timeout, interval time.
 		case <-time.After(interval):
 		}
 	}
-	return fmt.Errorf("istio/%s not ready after %s (%s); %s%s", istioName, timeout, why, istiodPodsState(ctx, cfg), hint)
+	state, pullFailed := istiodPodsState(ctx, cfg)
+	return fmt.Errorf("istio/%s not ready after %s (%s); %s%s", istioName, timeout, why, state, recreateHint(last, pullFailed))
 }
 
 // recreateHint is the way out for a CR that an earlier oinc created without
-// a hub: ensureResource leaves it as it is, on sail's default registry.
-func recreateHint(obj *unstructured.Unstructured) string {
-	if hub, _, _ := unstructured.NestedString(obj.Object, "spec", "values", "global", "hub"); hub != "" {
+// a hub, which ensureResource leaves as it is, when istiod cannot pull from
+// sail's default registry. recreating the CR fixes no other failure.
+func recreateHint(cr *unstructured.Unstructured, pullFailed bool) string {
+	if cr == nil || !pullFailed {
+		return ""
+	}
+	if hub, _, _ := unstructured.NestedString(cr.Object, "spec", "values", "global", "hub"); hub != "" {
 		return ""
 	}
 	return fmt.Sprintf("; istio/%s sets no values.global.hub and uses sail's default registry: delete it and re-run so oinc can recreate it with %s", istioName, istioHub)
@@ -200,26 +205,46 @@ func istioReadyState(obj *unstructured.Unstructured) (bool, string) {
 	return false, strings.Join(unmet, ", ")
 }
 
-// istiodPodsState says what keeps the istiod pods from being ready.
-func istiodPodsState(ctx context.Context, cfg *Config) string {
+// istiodPodsState says what keeps the istiod pods from being ready, and
+// whether one of them waits on an image it could not pull.
+func istiodPodsState(ctx context.Context, cfg *Config) (string, bool) {
 	pods, err := cfg.DynamicClient.Resource(podGVR).Namespace(istioNamespace).List(ctx, metav1.ListOptions{LabelSelector: "app=istiod"})
 	if err != nil {
-		return fmt.Sprintf("cannot list istiod pods: %v", err)
+		return fmt.Sprintf("cannot list istiod pods: %v", err), false
 	}
 	if len(pods.Items) == 0 {
-		return fmt.Sprintf("no istiod pods in %s", istioNamespace)
+		return fmt.Sprintf("no istiod pods in %s", istioNamespace), false
 	}
 	var states []string
+	pullFailed := false
 	for n := range pods.Items {
 		pod := &pods.Items[n]
 		if !podRunningReady(pod) {
 			states = append(states, podNotReadyState(pod))
+			pullFailed = pullFailed || imagePullFailed(pod)
 		}
 	}
 	if len(states) == 0 {
-		return "istiod pods are ready"
+		return "istiod pods are ready", false
 	}
-	return strings.Join(states, "; ")
+	return strings.Join(states, "; "), pullFailed
+}
+
+// imagePullFailed reports whether a container of the pod waits on an image
+// the kubelet could not pull.
+func imagePullFailed(pod *unstructured.Unstructured) bool {
+	statuses, _, _ := unstructured.NestedSlice(pod.Object, "status", "containerStatuses")
+	for _, s := range statuses {
+		sm, ok := s.(map[string]any)
+		if !ok {
+			continue
+		}
+		reason, _, _ := unstructured.NestedString(sm, "state", "waiting", "reason")
+		if reason == "ErrImagePull" || reason == "ImagePullBackOff" {
+			return true
+		}
+	}
+	return false
 }
 
 // podNotReadyState names each waiting container with its image and the
