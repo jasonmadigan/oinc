@@ -2,6 +2,7 @@ package addons
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -274,8 +275,9 @@ func TestWaitForIstioReady(t *testing.T) {
 	t.Run("context cancelled", func(t *testing.T) {
 		cctx, cancel := context.WithCancel(ctx)
 		cancel()
-		if err := waitForIstioReady(cctx, istioConfig(makeIstio(nil)), time.Second, time.Millisecond); err == nil {
-			t.Fatal("want error on cancelled context")
+		err := waitForIstioReady(cctx, istioConfig(makeIstio(nil)), time.Second, time.Millisecond)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("want context.Canceled, got %v", err)
 		}
 	})
 }
