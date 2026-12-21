@@ -133,6 +133,7 @@ func waitForIstioReady(ctx context.Context, cfg *Config, timeout, interval time.
 	cfg.Logger.Info("waiting for istio control plane", "istio", istioName, "namespace", istioNamespace)
 	deadline := time.Now().Add(timeout)
 	why := "not yet observed"
+	hint := ""
 
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
@@ -148,6 +149,7 @@ func waitForIstioReady(ctx context.Context, cfg *Config, timeout, interval time.
 				cfg.Logger.Info("istio control plane ready", "istio", istioName)
 				return nil
 			}
+			hint = recreateHint(obj)
 		}
 		cfg.Logger.Debug("waiting for istio control plane", "why", why)
 		select {
@@ -156,7 +158,16 @@ func waitForIstioReady(ctx context.Context, cfg *Config, timeout, interval time.
 		case <-time.After(interval):
 		}
 	}
-	return fmt.Errorf("istio/%s not ready after %s (%s); %s", istioName, timeout, why, istiodPodsState(ctx, cfg))
+	return fmt.Errorf("istio/%s not ready after %s (%s); %s%s", istioName, timeout, why, istiodPodsState(ctx, cfg), hint)
+}
+
+// recreateHint is the way out for a CR that an earlier oinc created without
+// a hub: ensureResource leaves it as it is, on sail's default registry.
+func recreateHint(obj *unstructured.Unstructured) string {
+	if hub, _, _ := unstructured.NestedString(obj.Object, "spec", "values", "global", "hub"); hub != "" {
+		return ""
+	}
+	return fmt.Sprintf("; istio/%s sets no values.global.hub and uses sail's default registry: delete it and re-run so oinc can recreate it with %s", istioName, istioHub)
 }
 
 // istioReadyState reports whether the CR's Ready condition is True, plus

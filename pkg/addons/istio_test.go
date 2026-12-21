@@ -174,8 +174,11 @@ func TestWaitForIstioReady(t *testing.T) {
 		}
 	})
 
-	t.Run("names a failed image pull", func(t *testing.T) {
-		cfg := istioConfig(makeIstio(istiodNotReady), makeIstiodPod(retiredPilotImage, "ImagePullBackOff", pullBackOff))
+	// the CR of an earlier oinc: no hub, so sail's retired default
+	t.Run("names a failed image pull and the way out", func(t *testing.T) {
+		cr := makeIstio(istiodNotReady)
+		unstructured.RemoveNestedField(cr.Object, "spec", "values")
+		cfg := istioConfig(cr, makeIstiodPod(retiredPilotImage, "ImagePullBackOff", pullBackOff))
 		err := waitForIstioReady(ctx, cfg, 20*time.Millisecond, time.Millisecond)
 		if err == nil {
 			t.Fatal("want timeout while istiod cannot pull its image")
@@ -188,6 +191,9 @@ func TestWaitForIstioReady(t *testing.T) {
 			"image " + retiredPilotImage,
 			"ImagePullBackOff",
 			"403 Forbidden",
+			"sets no values.global.hub",
+			"delete it and re-run",
+			"docker.io/istio",
 		} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("error %q should contain %q", err, want)
@@ -214,7 +220,8 @@ func TestWaitForIstioReady(t *testing.T) {
 		if strings.HasSuffix(err.Error(), ": ") {
 			t.Errorf("error %q must not end with an empty message", err)
 		}
-		for _, unwanted := range []string{"istiod-5d8f6c7b9-ready", "unrelated", "CrashLoopBackOff"} {
+		// the CR has oinc's hub, so recreating it would change nothing
+		for _, unwanted := range []string{"istiod-5d8f6c7b9-ready", "unrelated", "CrashLoopBackOff", "delete it"} {
 			if strings.Contains(err.Error(), unwanted) {
 				t.Errorf("error %q must not mention %q", err, unwanted)
 			}
