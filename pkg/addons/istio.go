@@ -159,18 +159,23 @@ func waitForIstioReady(ctx context.Context, cfg *Config, timeout, interval time.
 		}
 	}
 	state, pullFailed := istiodPodsState(ctx, cfg)
-	return fmt.Errorf("istio/%s not ready after %s (%s); %s%s", istioName, timeout, why, state, recreateHint(last, pullFailed))
+	return fmt.Errorf("istio/%s not ready after %s (%s); %s%s", istioName, timeout, why, state, recreateHint(ctx, cfg, last, pullFailed))
 }
 
 // recreateHint is the way out for a CR that an earlier oinc created without
 // a hub, which ensureResource leaves as it is, when istiod cannot pull from
-// sail's default registry. recreating the CR fixes no other failure.
-func recreateHint(cr *unstructured.Unstructured, pullFailed bool) string {
+// sail's default registry. recreating the CR fixes no other failure. with
+// mcp-gateway installed only a new cluster recovers in time: its extension's
+// controller backs off while istiod is down.
+func recreateHint(ctx context.Context, cfg *Config, cr *unstructured.Unstructured, pullFailed bool) string {
 	if cr == nil || !pullFailed {
 		return ""
 	}
 	if hub, _, _ := unstructured.NestedString(cr.Object, "spec", "values", "global", "hub"); hub != "" {
 		return ""
+	}
+	if mcpGatewayInstalled(ctx, cfg) {
+		return fmt.Sprintf("; istio/%s sets no values.global.hub and uses sail's default registry: recreate the cluster (oinc delete, then oinc create with this oinc), as mcp-gateway's extension controller does not recover promptly by itself", istioName)
 	}
 	return fmt.Sprintf("; istio/%s sets no values.global.hub and uses sail's default registry: delete it and re-run so oinc can recreate it with %s", istioName, istioHub)
 }

@@ -283,20 +283,31 @@ func TestWaitForIstioReady(t *testing.T) {
 }
 
 // a CR from an earlier oinc has no hub, so istiod cannot pull from sail's
-// retired default. recreating the CR fixes that and nothing else.
+// retired default. recreating the CR fixes that and nothing else, and with
+// mcp-gateway installed only a new cluster recovers in time.
 func TestIstioRecreateHint(t *testing.T) {
-	const hint = "istio/default sets no values.global.hub and uses sail's default registry: delete it and re-run so oinc can recreate it with docker.io/istio"
+	const (
+		deleteCR        = "istio/default sets no values.global.hub and uses sail's default registry: delete it and re-run so oinc can recreate it with docker.io/istio"
+		recreateCluster = "istio/default sets no values.global.hub and uses sail's default registry: recreate the cluster (oinc delete, then oinc create with this oinc), as mcp-gateway's extension controller does not recover promptly by itself"
+		livePilotImage  = "docker.io/istio/pilot:1.29.0"
+		livePullBackOff = `Back-off pulling image "docker.io/istio/pilot:1.29.0"`
+	)
 	tests := []struct {
-		name     string
-		hub      bool
-		pod      *unstructured.Unstructured
-		wantHint bool
+		name       string
+		hub        bool
+		mcpGateway bool
+		pod        *unstructured.Unstructured
+		want       string
 	}{
-		{"no hub, image pull back-off", false, makeIstiodPod(retiredPilotImage, "ImagePullBackOff", pullBackOff), true},
-		{"no hub, failed image pull", false, makeIstiodPod(retiredPilotImage, "ErrImagePull", pullForbidden), true},
-		{"no hub, unschedulable", false, makeUnschedulableIstiodPod(retiredPilotImage), false},
-		{"no hub, container creating", false, makeIstiodPod(retiredPilotImage, "ContainerCreating", ""), false},
-		{"oinc's hub, image pull back-off", true, makeIstiodPod("docker.io/istio/pilot:1.29.0", "ImagePullBackOff", `Back-off pulling image "docker.io/istio/pilot:1.29.0"`), false},
+		{"no hub, image pull back-off", false, false, makeIstiodPod(retiredPilotImage, "ImagePullBackOff", pullBackOff), deleteCR},
+		{"no hub, failed image pull", false, false, makeIstiodPod(retiredPilotImage, "ErrImagePull", pullForbidden), deleteCR},
+		{"no hub, image pull back-off, mcp-gateway", false, true, makeIstiodPod(retiredPilotImage, "ImagePullBackOff", pullBackOff), recreateCluster},
+		{"no hub, failed image pull, mcp-gateway", false, true, makeIstiodPod(retiredPilotImage, "ErrImagePull", pullForbidden), recreateCluster},
+		{"no hub, unschedulable", false, false, makeUnschedulableIstiodPod(retiredPilotImage), ""},
+		{"no hub, unschedulable, mcp-gateway", false, true, makeUnschedulableIstiodPod(retiredPilotImage), ""},
+		{"no hub, container creating", false, false, makeIstiodPod(retiredPilotImage, "ContainerCreating", ""), ""},
+		{"oinc's hub, image pull back-off", true, false, makeIstiodPod(livePilotImage, "ImagePullBackOff", livePullBackOff), ""},
+		{"oinc's hub, image pull back-off, mcp-gateway", true, true, makeIstiodPod(livePilotImage, "ImagePullBackOff", livePullBackOff), ""},
 	}
 
 	for _, tt := range tests {
@@ -305,12 +316,22 @@ func TestIstioRecreateHint(t *testing.T) {
 			if !tt.hub {
 				unstructured.RemoveNestedField(cr.Object, "spec", "values")
 			}
-			err := waitForIstioReady(context.Background(), istioConfig(cr, tt.pod), 20*time.Millisecond, time.Millisecond)
+			objs := []kruntime.Object{cr, tt.pod}
+			if tt.mcpGateway {
+				objs = append(objs, &unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Namespace",
+					"metadata":   map[string]any{"name": mcpGatewayNamespace},
+				}})
+			}
+			err := waitForIstioReady(context.Background(), istioConfig(objs...), 20*time.Millisecond, time.Millisecond)
 			if err == nil {
 				t.Fatal("want timeout")
 			}
-			if got := strings.Contains(err.Error(), hint); got != tt.wantHint {
-				t.Errorf("hint shown = %v, want %v, in %q", got, tt.wantHint, err)
+			for _, hint := range []string{deleteCR, recreateCluster} {
+				if got, want := strings.Contains(err.Error(), hint), hint == tt.want; got != want {
+					t.Errorf("hint %q shown = %v, want %v, in %q", hint, got, want, err)
+				}
 			}
 		})
 	}
