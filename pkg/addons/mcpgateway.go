@@ -140,6 +140,13 @@ func (m *mcpGateway) Install(ctx context.Context, cfg *Config) error {
 	return nil
 }
 
+// mcpGatewayInstalled reports whether the addon is on the cluster, found by its
+// namespace as oinc status finds it.
+func mcpGatewayInstalled(ctx context.Context, cfg *Config) bool {
+	_, err := cfg.DynamicClient.Resource(namespaceGVR).Get(ctx, mcpGatewayNamespace, metav1.GetOptions{})
+	return err == nil
+}
+
 // kuadrantMCPVersion detects ownership before considering a standalone install.
 // Checking the CRD also covers the interval before the child Deployment exists.
 func kuadrantMCPVersion(ctx context.Context, cfg *Config) (string, error) {
